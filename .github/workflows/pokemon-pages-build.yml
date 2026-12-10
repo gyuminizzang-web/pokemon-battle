@@ -1,0 +1,97 @@
+name: Pokemon Battle Lab - verified data deployment
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/configure-pages@v5
+      - name: Download battle datasets
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p _data/csv _site
+          source_url=https://play.pokemonshowdown.com/data
+          csv_url=https://raw.githubusercontent.com/PokeAPI/pokeapi/master/data/v2/csv
+          for f in pokedex moves learnsets; do
+            curl --fail --location --retry 3 --connect-timeout 15 --max-time 120 "$source_url/$f.json" -o "_data/$f.json"
+          done
+          curl --fail --location --retry 3 --connect-timeout 15 --max-time 120 "$source_url/items.js" -o _data/items.js
+          for f in pokemon pokemon_species_names move_names ability_names abilities items item_names; do
+            curl --fail --location --retry 3 --connect-timeout 15 --max-time 120 "$csv_url/$f.csv" -o "_data/csv/$f.csv"
+          done
+      - name: Convert item data to JSON
+        shell: bash
+        run: |
+          node <<'NODE'
+          const fs = require('node:fs');
+          const vm = require('node:vm');
+          const sandbox = {exports: {}, module: {exports: {} }};
+          sandbox.window = sandbox;
+          sandbox.self = sandbox;
+          vm.createContext(sandbox, {codeGeneration: {strings: false, wasm: false}});
+          vm.runInContext(fs.readFileSync('_data/items.js', 'utf8'), sandbox, {timeout: 5000});
+          const items = sandbox.exports.BattleItems || sandbox.module.exports.BattleItems || sandbox.BattleItems || vm.runInContext('typeof BattleItems === "object" ? BattleItems : null', sandbox, {timeout: 1000});
+          if (!items || Object.keys(items).length < 100) throw Error('Missing item dataset');
+          fs.writeFileSync('_data/items.json', JSON.stringify(items));
+          NODE
+      - name: Verify national dex and embed all data
+        shell: bash
+        run: |
+          python3 <<'PY'
+          import json, pathlib, re
+          data=pathlib.Path('_data')
+          def load(name, wrapper):
+              obj=json.loads((data/(name+'.json')).read_text(encoding='utf-8'))
+              obj=obj.get(wrapper, obj)
+              if not isinstance(obj,dict): raise ValueError(name+' must be an object')
+              return obj
+          dex=load('pokedex','BattlePokedex')
+          moves=load('moves','BattleMovedex')
+          learn=load('learnsets','BattleLearnsets')
+          items=load('items','BattleItems')
+          allowed={'Normal','Fire','Water','Electric','Grass','Ice','Fighting','Poison','Ground','Flying','Psychic','Bug','Rock','Ghost','Dragon','Dark','Steel','Fairy'}
+          species={v['num'] for v in dex.values() if isinstance(v,dict) and isinstance(v.get('num'),int) and 1<=v['num']<=1025 and v.get('baseStats') and v.get('types') and set(v['types'])<=allowed and v.get('isNonstandard') not in ['CAP','Custom','Pokestar'] and not re.match(r'^Mega(?:-[XYZ])?$',v.get('forme','')) and not re.search(r'Gmax',v.get('forme',''),re.I)}
+          missing=sorted(set(range(1,1026))-species)
+          if missing: raise ValueError(f'Incomplete National Dex: missing {missing}')
+          if len(moves)<500 or len(learn)<900: raise ValueError('Incomplete move/learnset data')
+          eligible=[v for v in items.values() if isinstance(v,dict) and v.get('name') and isinstance(v.get('num'),(int,float)) and v['num']>0 and not v.get('isPokeball') and v.get('isNonstandard') not in ['CAP','Custom','Pokestar','LGPE']]
+          if len(eligible)<100: raise ValueError('Incomplete held-item list')
+          csv={p.stem:p.read_text(encoding='utf-8') for p in (data/'csv').glob('*.csv')}
+          bundle={'pokedex':dex,'moves':moves,'learnsets':learn,'items':items,'csv':csv}
+          payload=json.dumps(bundle,ensure_ascii=False,separators=(',',':')).replace('<','\\u003c')
+          template=pathlib.Path('index.html').read_text(encoding='utf-8')
+          marker='<script id="pbl-data-bundle" type="application/json">null</script>'
+          if template.count(marker)!=1: raise ValueError('Upload the V5.3 index.html template first')
+          html=template.replace(marker,'<script id="pbl-data-bundle" type="application/json">'+payload+'</script>',1)
+          pathlib.Path('_site/index.html').write_text(html,encoding='utf-8')
+          pathlib.Path('_site/.nojekyll').touch()
+          print(f'Verified: {len(species)}/1025 species, {len(dex)} dex entries, {len(moves)} moves, {len(learn)} learnset entries, {len(eligible)} eligible item records')
+          PY
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy verified game
+        id: deployment
+        uses: actions/deploy-pages@v4
