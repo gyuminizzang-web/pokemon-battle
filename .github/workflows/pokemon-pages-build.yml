@@ -82,6 +82,14 @@ jobs:
           pathlib.Path('_site/.nojekyll').touch()
           print(f'Verified: {len(species)}/1025 species, {len(dex)} dex entries, {len(moves)} moves, {len(learn)} learnset entries, {len(eligible)} eligible item records')
           PY
+      - name: Install test dependencies
+        run: |
+          python3 -m pip install beautifulsoup4 playwright
+          python3 -m playwright install --with-deps chromium
+
+      - name: Run automated battle tests
+        run: |
+          python3 tests/test_bundle.py _site/index.html
       - uses: actions/upload-pages-artifact@v3
         with:
           path: _site
